@@ -2345,6 +2345,8 @@
       "invalidAmount": "invalid amount",
       "invalidData": "invalid data",
       "paymentRequestAccountMismatch": "This payment request is for a different network or asset. Open the matching account and try again.",
+      "swapSellAmountMismatch": "The swap provider requested a different sell amount than you entered. The swap was stopped. Please request a new quote and try again.",
+      "swapTermsMismatch": "The prepared swap does not match your selected assets, account or route. The swap was stopped. Please request a new quote and try again.",
       "syncInProgress": "The account is still syncing. Please wait until syncing is complete and try again."
     },
     "fee": {

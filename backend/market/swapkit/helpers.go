@@ -85,6 +85,12 @@ func assetFromCoinCode(coinCode string) (string, bool) {
 	return asset, ok
 }
 
+// AssetMatchesCoinCode compares a returned asset identifier with the selected coin or token.
+func AssetMatchesCoinCode(asset, coinCode string) bool {
+	expected, ok := assetFromCoinCode(coinCode)
+	return ok && strings.EqualFold(asset, expected)
+}
+
 // FormatAmount converts a user-entered amount from the coin's display unit into the decimal string
 // expected by SwapKit.
 func FormatAmount(coin coinpkg.Coin, amount string) (string, error) {

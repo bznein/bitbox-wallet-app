@@ -35,6 +35,8 @@ func TestPrepareSwapRefundRoundTrip(t *testing.T) {
 			}
 			sellAccount, err := b.GetAccountFromCode(sellCode)
 			require.NoError(t, err)
+			sellAmount, err := sellAccount.Coin().ParseAmount("1")
+			require.NoError(t, err)
 			expectedAddress, expectedDerivation, err := swapReceiveAddress(sellAccount)
 			require.NoError(t, err)
 			mock := sellAccount.(*accountsMocks.InterfaceMock)
@@ -54,7 +56,7 @@ func TestPrepareSwapRefundRoundTrip(t *testing.T) {
 				// A provider's derivation metadata is untrusted and must be replaced locally.
 				signedRequest = paymentrequest.Slip24{
 					RecipientName: "SWAPKIT (NEAR)", Signature: "c2ln",
-					Outputs: []paymentrequest.Slip24Out{{Amount: "100000", Address: body.SourceAddress}},
+					Outputs: []paymentrequest.Slip24Out{{Amount: sellAmount.BigInt().String(), Address: body.SourceAddress}},
 					Memos: []paymentrequest.Slip24Memo{
 						{Type: "refund", Refund: &paymentrequest.Slip24Refund{
 							Address:           body.SourceAddress,
@@ -151,7 +153,7 @@ func TestSwapRefundAddressComparison(t *testing.T) {
 		result, err := swapSignTxInput(request, account.Coin(), nil, address, derivation)
 		require.NoError(t, err)
 		require.Equal(t, actual, result.PaymentRequest.Memos[0].Refund.Address)
-		require.False(t, swapRefundAddressMatches(account.Coin(), address, "not-an-address"))
+		require.False(t, swapAddressMatches(account.Coin(), address, "not-an-address"))
 	}
 }
 
@@ -168,7 +170,7 @@ func TestPrepareSwapRejectsMissingRefund(t *testing.T) {
 			Memos: []paymentrequest.Slip24Memo{{Type: "coinPurchase", CoinPurchase: &paymentrequest.Slip24CoinPurchase{
 				CoinType: 60, Amount: "1 ETH", Address: body.DestinationAddress,
 			}}},
-			Outputs: []paymentrequest.Slip24Out{{Amount: "100000", Address: body.SourceAddress}},
+			Outputs: []paymentrequest.Slip24Out{{Amount: "100000000", Address: body.SourceAddress}},
 		}
 		response, err := json.Marshal(swapkit.SwapResponse{Meta: swapkit.SwapMeta{Slip24: paymentRequest}})
 		require.NoError(t, err)

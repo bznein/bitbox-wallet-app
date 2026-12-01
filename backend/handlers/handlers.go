@@ -19,6 +19,7 @@ import (
 
 	"github.com/BitBoxSwiss/bitbox-wallet-app/backend"
 	"github.com/BitBoxSwiss/bitbox-wallet-app/backend/accounts"
+	accountErrors "github.com/BitBoxSwiss/bitbox-wallet-app/backend/accounts/errors"
 	accountsTypes "github.com/BitBoxSwiss/bitbox-wallet-app/backend/accounts/types"
 	"github.com/BitBoxSwiss/bitbox-wallet-app/backend/banners"
 	"github.com/BitBoxSwiss/bitbox-wallet-app/backend/bitsurance"
@@ -2108,10 +2109,11 @@ func (handlers *Handlers) postSwapSign(r *http.Request) interface{} {
 		request.SellAmount,
 	)
 	if err != nil {
-		if errp.Cause(err) == accounts.ErrSyncInProgress {
-			return result{Success: false, ErrorCode: accounts.ErrSyncInProgress, ErrorMessage: err.Error()}
+		errorCode, _ := errp.Cause(err).(errp.ErrorCode)
+		if validationError, ok := errp.Cause(err).(accountErrors.TxValidationError); ok {
+			errorCode = errp.ErrorCode(validationError)
 		}
-		return result{Success: false, ErrorMessage: err.Error()}
+		return result{Success: false, ErrorCode: errorCode, ErrorMessage: err.Error()}
 	}
 
 	return result{

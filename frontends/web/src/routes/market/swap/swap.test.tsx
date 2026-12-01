@@ -1241,6 +1241,20 @@ describe('routes/market/swap', () => {
       vi.mocked(accountApi.sendTx).mockReset().mockImplementation(() => new Promise(() => {}));
     });
 
+    // A prepared trade mismatch is explained before any proposal or device signing can start.
+    it.each([
+      ['swapSellAmountMismatch', 'The swap provider requested a different sell amount than you entered. The swap was stopped. Please request a new quote and try again.'],
+      ['swapTermsMismatch', 'The prepared swap does not match your selected assets, account or route. The swap was stopped. Please request a new quote and try again.'],
+    ] as const)('stops preparation on %s', async (errorCode, message) => {
+      vi.mocked(swapApi.signSwap).mockResolvedValue({ success: false, errorCode, errorMessage: 'Technical details' });
+      renderSwapFlow();
+      await requestReview();
+
+      await waitFor(() => expect(alertUser).toHaveBeenCalledExactlyOnceWith(message));
+      expect(accountApi.proposeTx).not.toHaveBeenCalled();
+      expect(accountApi.sendTx).not.toHaveBeenCalled();
+    });
+
     // Both providers can reprice in either direction; review and fiat must use preparation, not preview.
     it.each([
       ['FLASHNET', '1.240000000000000001'], ['FLASHNET', '1.22'], ['FLASHNET', '1.23'],

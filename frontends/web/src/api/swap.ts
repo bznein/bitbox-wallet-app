@@ -111,7 +111,7 @@ export type TSwapSignResponse = {
   txInput: TTxInput;
 } | {
   success: false;
-  errorCode?: 'syncInProgress';
+  errorCode?: 'invalidAmount' | 'swapSellAmountMismatch' | 'swapTermsMismatch' | 'syncInProgress';
   errorMessage: string;
 };
 

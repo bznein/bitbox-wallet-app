@@ -5,6 +5,7 @@ package backend
 import (
 	"context"
 	"errors"
+	"math/big"
 	"slices"
 	"sort"
 	"strings"
@@ -23,6 +24,13 @@ import (
 	"github.com/BitBoxSwiss/bitbox-wallet-app/util/errp"
 	addresspkg "github.com/btcsuite/btcd/address/v2"
 	"github.com/ethereum/go-ethereum/common"
+)
+
+const (
+	// ErrSwapSellAmountMismatch means the signed payment differs from the user's sell amount.
+	ErrSwapSellAmountMismatch errp.ErrorCode = "swapSellAmountMismatch"
+	// ErrSwapTermsMismatch means the prepared swap does not match the selected trade.
+	ErrSwapTermsMismatch errp.ErrorCode = "swapTermsMismatch"
 )
 
 // SwapAccount contains the backend-native data needed to serialize swap accounts.
@@ -439,10 +447,16 @@ func (backend *Backend) PrepareSwap(
 		return nil, err
 	}
 
-	swapSellAmount, err := swapkit.FormatAmount(sellAccount.Coin(), sellAmount)
+	// Parse exactly in the user's display unit, before requesting the provider's final terms.
+	sellUnit := coinpkg.DecimalsExp(sellAccount.Coin(), false)
+	if sellAccount.Coin().GetFormatUnit(false) == string(coinpkg.BtcUnitSats) {
+		sellUnit = big.NewInt(1)
+	}
+	enteredSellAmount, err := coinpkg.NewSendAmount(sellAmount).Amount(sellUnit, false)
 	if err != nil {
 		return nil, err
 	}
+	swapSellAmount := coinpkg.ToUnitRat(enteredSellAmount, sellAccount.Coin(), false).FloatString(int(sellAccount.Coin().Decimals(false)))
 
 	swapResponse, swapError := swapkit.NewSwap(
 		context.Background(),
@@ -467,9 +481,26 @@ func (backend *Backend) PrepareSwap(
 	if len(paymentRequest.Outputs) != 1 {
 		return nil, errp.New("Missing or multiple payment request output unsupported")
 	}
-	expectedBuyAmount, err := swapReceiveAmount(paymentRequest, buyAccount.Coin())
+	signedSellAmount, err := paymentRequest.Outputs[0].AmountBigInt()
 	if err != nil {
 		return nil, err
+	}
+	if signedSellAmount.Cmp(enteredSellAmount.BigInt()) != 0 {
+		return nil, errp.WithStack(ErrSwapSellAmountMismatch)
+	}
+	expectedBuyAmount, err := swapReceiveAmount(paymentRequest, buyAccount.Coin(), destinationAddress)
+	if err != nil {
+		return nil, errp.WithMessage(ErrSwapTermsMismatch, err.Error())
+	}
+	// Response fields are unsigned: they can reject inconsistent metadata, never replace signed terms.
+	if (swapResponse.RouteID != "" && swapResponse.RouteID != routeID) ||
+		(swapResponse.SellAsset != "" && !swapkit.AssetMatchesCoinCode(swapResponse.SellAsset, string(sellAccount.Coin().Code()))) ||
+		(swapResponse.BuyAsset != "" && !swapkit.AssetMatchesCoinCode(swapResponse.BuyAsset, string(buyAccount.Coin().Code()))) ||
+		(swapResponse.SourceAddress != "" && !swapAddressMatches(sellAccount.Coin(), sourceAddress, swapResponse.SourceAddress)) ||
+		(swapResponse.DestinationAddr != "" && !swapAddressMatches(buyAccount.Coin(), destinationAddress, swapResponse.DestinationAddr)) ||
+		(swapResponse.TargetAddress != "" && !swapAddressMatches(sellAccount.Coin(), paymentRequest.Outputs[0].Address, swapResponse.TargetAddress)) ||
+		(swapResponse.InboundAddress != "" && !swapAddressMatches(sellAccount.Coin(), paymentRequest.Outputs[0].Address, swapResponse.InboundAddress)) {
+		return nil, errp.WithStack(ErrSwapTermsMismatch)
 	}
 	txInput, err := swapSignTxInput(
 		paymentRequest, sellAccount.Coin(), destinationDerivation, sourceAddress, refundDerivation,
@@ -574,8 +605,8 @@ func (backend *Backend) appendERC20SwapAccounts(
 	return sellAccounts, buyAccounts
 }
 
-// swapReceiveAmount parses the signed purchase amount into the buy asset's smallest unit.
-func swapReceiveAmount(paymentRequest *paymentrequest.Slip24, buyCoin coinpkg.Coin) (coinpkg.Amount, error) {
+// swapReceiveAmount validates the signed purchase terms and parses the buy amount in base units.
+func swapReceiveAmount(paymentRequest *paymentrequest.Slip24, buyCoin coinpkg.Coin, destinationAddress string) (coinpkg.Amount, error) {
 	var purchase *paymentrequest.Slip24CoinPurchase
 	for _, memo := range paymentRequest.Memos {
 		if memo.Type != "coinPurchase" {
@@ -588,6 +619,18 @@ func swapReceiveAmount(paymentRequest *paymentrequest.Slip24, buyCoin coinpkg.Co
 	}
 	if purchase == nil {
 		return coinpkg.Amount{}, errp.New("Missing coinPurchase payment request memo")
+	}
+	coinCode := buyCoin.Code()
+	// ERC20 memos identify Ethereum by coin type and the token by its amount unit.
+	if strings.HasPrefix(string(coinCode), "eth-erc20-") {
+		coinCode = coinpkg.CodeETH
+	}
+	coinType, ok := coinpkg.BIP44CoinType(coinCode)
+	if !ok || purchase.CoinType != coinType {
+		return coinpkg.Amount{}, errp.New("Swap purchase asset does not match buy account")
+	}
+	if !swapAddressMatches(buyCoin, destinationAddress, purchase.Address) {
+		return coinpkg.Amount{}, errp.New("Swap purchase address does not match buy account")
 	}
 	parts := strings.Fields(purchase.Amount)
 	if len(parts) != 2 || parts[1] != buyCoin.Unit(false) {
@@ -641,7 +684,7 @@ func frontendPaymentRequest(
 				return nil, errp.New("Missing or ambiguous swap refund derivation")
 			}
 			refundCount++
-			if !swapRefundAddressMatches(sellCoin, refundAddress, memo.Refund.Address) {
+			if !swapAddressMatches(sellCoin, refundAddress, memo.Refund.Address) {
 				return nil, errp.New("Swap refund address does not match sell account")
 			}
 			memos = append(memos, paymentrequest.Slip24Memo{
@@ -744,8 +787,8 @@ func swapReceiveAddress(account accounts.Interface) (string, *paymentrequest.Sli
 }
 
 // Compare decoded addresses without changing the provider's signed address representation.
-func swapRefundAddressMatches(sellCoin coinpkg.Coin, expected, actual string) bool {
-	switch coin := sellCoin.(type) {
+func swapAddressMatches(accountCoin coinpkg.Coin, expected, actual string) bool {
+	switch coin := accountCoin.(type) {
 	case *eth.Coin:
 		return common.IsHexAddress(expected) && common.IsHexAddress(actual) &&
 			common.HexToAddress(expected) == common.HexToAddress(actual)

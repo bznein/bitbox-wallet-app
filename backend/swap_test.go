@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/BitBoxSwiss/bitbox-wallet-app/backend/accounts"
+	accountErrors "github.com/BitBoxSwiss/bitbox-wallet-app/backend/accounts/errors"
 	accountsMocks "github.com/BitBoxSwiss/bitbox-wallet-app/backend/accounts/mocks"
 	accountsTypes "github.com/BitBoxSwiss/bitbox-wallet-app/backend/accounts/types"
 	"github.com/BitBoxSwiss/bitbox-wallet-app/backend/coins/btc"
@@ -249,7 +250,8 @@ func TestPrepareSwapUsesSignedReceiveAmount(t *testing.T) {
 
 			prepared, err := b.PrepareSwap("v0-55555555-btc-0", "v0-55555555-eth-0", "route-1", "0.1")
 			if test.wantAmount == "" {
-				require.EqualError(t, err, "Invalid coinPurchase amount")
+				require.Equal(t, ErrSwapTermsMismatch, errp.Cause(err))
+				require.ErrorContains(t, err, "Invalid coinPurchase amount")
 				require.Nil(t, prepared)
 				return
 			}
@@ -263,8 +265,168 @@ func TestPrepareSwapUsesSignedReceiveAmount(t *testing.T) {
 	}
 }
 
+// Signed terms must match the selected trade in base units, even when unsigned response fields agree.
+// Optional response metadata can reject inconsistencies but cannot authorize different signed terms.
+func TestPrepareSwapValidatesTrade(t *testing.T) {
+	b := newBackend(t, testnetDisabled, regtestDisabled)
+	defer b.Close()
+	b.registerKeystore(makeBitBox02Multi())
+	btcCoin, err := b.Coin(coinpkg.CodeBTC)
+	require.NoError(t, err)
+	for _, test := range []struct {
+		name      string
+		btcUnit   coinpkg.BtcUnit
+		sellCode  accountsTypes.Code
+		buyCode   accountsTypes.Code
+		entered   string
+		signed    string
+		change    func(*swapkit.SwapResponse)
+		wantError errp.ErrorCode
+	}{
+		{name: "BTC decimal", entered: "0.001000000", signed: "100000"},
+		{name: "BTC sat display", btcUnit: coinpkg.BtcUnitSats, entered: "100000.0", signed: "100000"},
+		{name: "ETH exact large integer", sellCode: "v0-55555555-eth-0", buyCode: "v0-55555555-btc-0", entered: "31.994750750127981419", signed: "31994750750127981419"},
+		{name: "one sat more", entered: "0.001", signed: "100001", wantError: ErrSwapSellAmountMismatch},
+		{name: "one sat less", entered: "0.001", signed: "99999", wantError: ErrSwapSellAmountMismatch},
+		{name: "one wei more", sellCode: "v0-55555555-eth-0", buyCode: "v0-55555555-btc-0", entered: "0.1", signed: "100000000000000001", wantError: ErrSwapSellAmountMismatch},
+		{name: "purchase address", change: func(r *swapkit.SwapResponse) {
+			r.Meta.Slip24.Memos[0].CoinPurchase.Address = "0x0000000000000000000000000000000000000001"
+		}, wantError: ErrSwapTermsMismatch},
+		{name: "BTC purchase address", sellCode: "v0-55555555-eth-0", buyCode: "v0-55555555-btc-0", entered: "0.1", signed: "100000000000000000", change: func(r *swapkit.SwapResponse) {
+			r.Meta.Slip24.Memos[0].CoinPurchase.Address = "1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa"
+		}, wantError: ErrSwapTermsMismatch},
+		{name: "purchase chain", change: func(r *swapkit.SwapResponse) { r.Meta.Slip24.Memos[0].CoinPurchase.CoinType = 0 }, wantError: ErrSwapTermsMismatch},
+		{name: "purchase unit", change: func(r *swapkit.SwapResponse) { r.Meta.Slip24.Memos[0].CoinPurchase.Amount = "1.25 BTC" }, wantError: ErrSwapTermsMismatch},
+		{name: "purchase address case", change: func(r *swapkit.SwapResponse) {
+			r.Meta.Slip24.Memos[0].CoinPurchase.Address = strings.ToLower(r.DestinationAddr)
+		}},
+		{name: "ERC20 purchase", buyCode: "v0-55555555-eth-0-eth-erc20-usdc"},
+		{name: "ERC20 wrong unit", buyCode: "v0-55555555-eth-0-eth-erc20-usdc", change: func(r *swapkit.SwapResponse) { r.Meta.Slip24.Memos[0].CoinPurchase.Amount = "1.25 ETH" }, wantError: ErrSwapTermsMismatch},
+		{name: "route", change: func(r *swapkit.SwapResponse) { r.RouteID = "other-route" }, wantError: ErrSwapTermsMismatch},
+		{name: "sell asset", change: func(r *swapkit.SwapResponse) { r.SellAsset = "LTC.LTC" }, wantError: ErrSwapTermsMismatch},
+		{name: "buy asset", change: func(r *swapkit.SwapResponse) { r.BuyAsset = "BTC.BTC" }, wantError: ErrSwapTermsMismatch},
+		{name: "token contract", buyCode: "v0-55555555-eth-0-eth-erc20-usdc", change: func(r *swapkit.SwapResponse) { r.BuyAsset = "ETH.USDC-0x0000000000000000000000000000000000000001" }, wantError: ErrSwapTermsMismatch},
+		{name: "source address", change: func(r *swapkit.SwapResponse) { r.SourceAddress = "1GqULdYGDRfF3w85yGmEq8LTWecpKn8JMJ" }, wantError: ErrSwapTermsMismatch},
+		{name: "destination address", change: func(r *swapkit.SwapResponse) { r.DestinationAddr = "0x0000000000000000000000000000000000000001" }, wantError: ErrSwapTermsMismatch},
+		{name: "target address", change: func(r *swapkit.SwapResponse) { r.TargetAddress = "1GqULdYGDRfF3w85yGmEq8LTWecpKn8JMJ" }, wantError: ErrSwapTermsMismatch},
+		{name: "inbound address", change: func(r *swapkit.SwapResponse) { r.InboundAddress = "1GqULdYGDRfF3w85yGmEq8LTWecpKn8JMJ" }, wantError: ErrSwapTermsMismatch},
+		{name: "optional metadata absent", change: func(r *swapkit.SwapResponse) {
+			r.RouteID, r.SellAsset, r.BuyAsset, r.SellAmount = "", "", "", ""
+			r.SourceAddress, r.DestinationAddr, r.TargetAddress, r.InboundAddress = "", "", "", ""
+		}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			btcCoin.(*btc.Coin).SetFormatUnit(test.btcUnit)
+			sellCode, buyCode := test.sellCode, test.buyCode
+			if sellCode == "" {
+				sellCode = "v0-55555555-btc-0"
+			}
+			if buyCode == "" {
+				buyCode = "v0-55555555-eth-0"
+			}
+			entered, signed := test.entered, test.signed
+			if entered == "" {
+				entered = "0.001"
+			}
+			if signed == "" {
+				signed = "100000"
+			}
+			b.httpClient = &http.Client{Transport: swapQuoteTransport(func(request *http.Request) (*http.Response, error) {
+				var body swapkit.SwapRequest
+				require.NoError(t, json.NewDecoder(request.Body).Decode(&body))
+				buyAccount, err := b.GetAccountFromCode(buyCode)
+				require.NoError(t, err)
+				sellAccount, err := b.GetAccountFromCode(sellCode)
+				require.NoError(t, err)
+				sellAmount, err := swapkit.FormatAmount(sellAccount.Coin(), entered)
+				require.NoError(t, err)
+				buyAsset := "ETH.ETH"
+				coinType := uint32(60)
+				if buyCode == "v0-55555555-btc-0" {
+					buyAsset, coinType = "BTC.BTC", 0
+				} else if buyAccount.Coin().Code() == "eth-erc20-usdc" {
+					buyAsset = "ETH.USDC-0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48"
+				}
+				sellAsset := "BTC.BTC"
+				if sellAccount.Coin().Code() == coinpkg.CodeETH {
+					sellAsset = "ETH.ETH"
+				}
+				response := swapkit.SwapResponse{
+					RouteID: body.RouteID, SellAsset: sellAsset, BuyAsset: buyAsset, SellAmount: sellAmount,
+					SourceAddress: body.SourceAddress, DestinationAddr: body.DestinationAddress,
+					TargetAddress: body.SourceAddress, InboundAddress: body.SourceAddress,
+					ExpectedBuyAmount: "0.9",
+					Meta: swapkit.SwapMeta{Slip24: &paymentrequest.Slip24{
+						Signature: "signed-payload",
+						Outputs:   []paymentrequest.Slip24Out{{Amount: signed, Address: body.SourceAddress}},
+						Memos: []paymentrequest.Slip24Memo{
+							{Type: "coinPurchase", CoinPurchase: &paymentrequest.Slip24CoinPurchase{
+								Amount: "1.25 " + buyAccount.Coin().Unit(false), CoinType: coinType, Address: body.DestinationAddress,
+							}},
+							{Type: "refund", Refund: &paymentrequest.Slip24Refund{Address: body.SourceAddress}},
+						},
+					}},
+				}
+				if test.change != nil {
+					test.change(&response)
+				}
+				encoded, err := json.Marshal(response)
+				require.NoError(t, err)
+				return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(bytes.NewReader(encoded))}, nil
+			})}
+			prepared, err := b.PrepareSwap(buyCode, sellCode, "selected-route", entered)
+			if test.wantError != "" {
+				require.Equal(t, test.wantError, errp.Cause(err))
+				require.Nil(t, prepared)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, signed, prepared.TxInput.PaymentRequest.Outputs[0].Amount)
+			require.Equal(t, "signed-payload", prepared.TxInput.PaymentRequest.Signature)
+			buyAccount, err := b.GetAccountFromCode(buyCode)
+			require.NoError(t, err)
+			amount, err := coinpkg.NewSendAmount("1.25").Amount(coinpkg.DecimalsExp(buyAccount.Coin(), false), false)
+			require.NoError(t, err)
+			require.Equal(t, buyAccount.Coin().FormatAmount(amount, false), prepared.ExpectedOutput.Amount)
+		})
+	}
+}
+
+// Invalid entries must fail before contacting the provider, without rounding away fractional base units.
+func TestPrepareSwapRejectsInvalidSellAmount(t *testing.T) {
+	b := newBackend(t, testnetDisabled, regtestDisabled)
+	defer b.Close()
+	b.registerKeystore(makeBitBox02Multi())
+	b.httpClient = &http.Client{Transport: swapQuoteTransport(func(*http.Request) (*http.Response, error) {
+		t.Fatal("Invalid sell amount must not request a swap")
+		return nil, nil
+	})}
+	btcCoin, err := b.Coin(coinpkg.CodeBTC)
+	require.NoError(t, err)
+	for _, test := range []struct {
+		unit   coinpkg.BtcUnit
+		amount string
+	}{
+		{coinpkg.BtcUnitDefault, "0.000000001"},
+		{coinpkg.BtcUnitSats, "100000.1"},
+		{coinpkg.BtcUnitDefault, "0"},
+		{coinpkg.BtcUnitDefault, "-1"},
+	} {
+		t.Run(string(test.unit)+"/"+test.amount, func(t *testing.T) {
+			btcCoin.(*btc.Coin).SetFormatUnit(test.unit)
+			prepared, err := b.PrepareSwap("v0-55555555-eth-0", "v0-55555555-btc-0", "route", test.amount)
+			require.Equal(t, accountErrors.ErrInvalidAmount, errp.Cause(err))
+			require.Nil(t, prepared)
+		})
+	}
+}
+
 // Receive amounts retain exact asset precision and reject ambiguous or unusable purchase memos.
 func TestSwapReceiveAmount(t *testing.T) {
+	b := newBackend(t, testnetDisabled, regtestDisabled)
+	defer b.Close()
+	btcCoin, err := b.Coin(coinpkg.CodeBTC)
+	require.NoError(t, err)
 	for _, test := range []struct {
 		name     string
 		unit     string
@@ -285,14 +447,19 @@ func TestSwapReceiveAmount(t *testing.T) {
 		{"fraction", "BTC", 8, "1/2 BTC", ""},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			buyCoin := &coinMocks.CoinMock{
-				UnitFunc:     func(bool) string { return test.unit },
-				DecimalsFunc: func(bool) uint { return test.decimals },
+			var buyCoin coinpkg.Coin = btcCoin
+			coinType := uint32(0)
+			address := "1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa"
+			if test.unit != "BTC" {
+				buyCoin = eth.NewCoin(nil, "eth-erc20-test", test.unit, test.unit, "ETH",
+					params.MainnetChainConfig, "", nil, erc20.NewToken("0x0000000000000000000000000000000000000001", test.decimals))
+				coinType = 60
+				address = "0x986f66F28C6a2BBE939dF3161D1D2b238933895c"
 			}
 			request := &paymentrequest.Slip24{Memos: []paymentrequest.Slip24Memo{{
-				Type: "coinPurchase", CoinPurchase: &paymentrequest.Slip24CoinPurchase{Amount: test.amount},
+				Type: "coinPurchase", CoinPurchase: &paymentrequest.Slip24CoinPurchase{Amount: test.amount, CoinType: coinType, Address: address},
 			}}}
-			amount, err := swapReceiveAmount(request, buyCoin)
+			amount, err := swapReceiveAmount(request, buyCoin, address)
 			if test.want == "" {
 				require.Error(t, err)
 				return
@@ -312,7 +479,7 @@ func TestSwapReceiveAmount(t *testing.T) {
 			{Type: "coinPurchase", CoinPurchase: &paymentrequest.Slip24CoinPurchase{Amount: "2 BTC"}},
 		},
 	} {
-		_, err := swapReceiveAmount(&paymentrequest.Slip24{Memos: memos}, nil)
+		_, err := swapReceiveAmount(&paymentrequest.Slip24{Memos: memos}, nil, "")
 		require.Error(t, err)
 	}
 }
